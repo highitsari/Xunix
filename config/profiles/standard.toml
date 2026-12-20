@@ -1,0 +1,21 @@
+# XUNIX standard profile: for newer laptops with more RAM and a capable GPU.
+# Settings are placeholders for the OS layer and are not read by the shell yet.
+
+[desktop]
+animations = true
+compositor_effects = "full"
+topbar = true
+dock = true
+dock_icon_size = 48
+
+[services]
+indexing = true
+background_sync = true
+
+[phone]
+scrcpy_max_size = 1920
+scrcpy_max_fps = 60
+scrcpy_bitrate = "8M"
+
+[shell]
+history_size = 1000
