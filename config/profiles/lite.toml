@@ -1,0 +1,21 @@
+# XUNIX lite profile: for older laptops such as Intel Celeron machines with about 4 GB of RAM.
+# Settings are placeholders for the OS layer and are not read by the shell yet.
+
+[desktop]
+animations = false
+compositor_effects = "none"
+topbar = true
+dock = true
+dock_icon_size = 32
+
+[services]
+indexing = false
+background_sync = false
+
+[phone]
+scrcpy_max_size = 1024
+scrcpy_max_fps = 30
+scrcpy_bitrate = "4M"
+
+[shell]
+history_size = 500
