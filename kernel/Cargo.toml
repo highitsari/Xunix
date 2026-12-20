@@ -1,0 +1,20 @@
+[package]
+name = "xunix-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "XUNIX bare-metal x86_64 kernel (Limine boot protocol)"
+license = "MIT"
+publish = false
+
+[dependencies]
+limine = "0.5"
+spin = "0.9"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
