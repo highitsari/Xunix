@@ -80,6 +80,8 @@ pub fn _print(args: fmt::Arguments) {
         .lock()
         .write_fmt(args)
         .expect("serial write failed");
+    // Mirror to the framebuffer console. No-op until console::init has run.
+    crate::console::_print(args);
 }
 
 #[macro_export]
