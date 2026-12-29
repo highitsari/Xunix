@@ -247,3 +247,36 @@ pub fn render_desktop(fb: &mut Framebuffer, focused: usize) {
         win.draw(fb);
     }
 }
+
+/// Rectangle of the terminal window (window 0 in the master-stack layout) for a
+/// framebuffer of the given size. Must match the layout used by `render_desktop`.
+pub fn terminal_rect(fb_w: usize, fb_h: usize) -> Rect {
+    let area = Rect::new(0, BAR_H, fb_w, fb_h.saturating_sub(BAR_H));
+    let mut rects = [Rect::ZERO; 8];
+    if tile(area, &mut rects, 3) == 0 {
+        Rect::ZERO
+    } else {
+        rects[0]
+    }
+}
+
+/// Top-left pixel of text line `i` inside a window's content area.
+pub fn line_pos(r: Rect, i: usize) -> (usize, usize) {
+    (
+        r.x + BORDER + PAD_X,
+        r.y + BORDER + TITLE_H + PAD_X + i * (GLYPH_H + LINE_GAP),
+    )
+}
+
+/// How many text lines fit in a window's content area. Matches the clipping in `Window::draw`.
+pub fn content_rows(r: Rect) -> usize {
+    if r.width <= 2 * BORDER || r.height <= 2 * BORDER + TITLE_H {
+        return 0;
+    }
+    let content_h = r.height - 2 * BORDER - TITLE_H;
+    let need = PAD_X + GLYPH_H;
+    if content_h < need {
+        return 0;
+    }
+    (content_h - need) / (GLYPH_H + LINE_GAP) + 1
+}
