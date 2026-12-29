@@ -24,6 +24,10 @@ pub struct Framebuffer {
     blue_shift: u8,
 }
 
+// The framebuffer is a hardware-owned memory region with no thread affinity. The kernel is
+// single-core and only reaches it through the console's spin lock, so moving it is sound.
+unsafe impl Send for Framebuffer {}
+
 impl Framebuffer {
     pub fn width(&self) -> usize {
         self.width
@@ -71,6 +75,19 @@ impl Framebuffer {
     /// Fills the entire framebuffer with one color.
     pub fn clear(&mut self, color: u32) {
         self.fill_rect(0, 0, self.width, self.height, color);
+    }
+
+    /// Moves the picture up by `px` rows and fills the freed bottom rows with `color`.
+    pub fn scroll_up(&mut self, px: usize, color: u32) {
+        let px = px.min(self.height);
+        let shift = px * self.pitch;
+        let remaining = (self.height - px) * self.pitch;
+        unsafe {
+            // ptr::copy handles the overlapping source and destination ranges.
+            ptr::copy(self.base.add(shift), self.base, remaining);
+        }
+        let h = self.height;
+        self.fill_rect(0, h - px, self.width, px, color);
     }
 }
 
