@@ -1,5 +1,5 @@
 //! XUNIX kernel entry point. Boots via the Limine boot protocol, prints to COM1,
-//! and draws a boot banner on the Limine GOP framebuffer console.
+//! and renders the tiling desktop on the Limine GOP framebuffer.
 #![no_std]
 #![no_main]
 
@@ -8,6 +8,7 @@ mod serial;
 mod console;
 mod font;
 mod framebuffer;
+mod wm;
 
 use core::panic::PanicInfo;
 use limine::BaseRevision;
@@ -29,9 +30,12 @@ extern "C" fn _start() -> ! {
     }
 
     match framebuffer::init() {
-        Some(fb) => {
-            console::init(fb);
-            draw_banner();
+        Some(mut fb) => {
+            println!("framebuffer: {}x{} online", fb.width(), fb.height());
+            // The tiling desktop owns the screen. The text console is not started here,
+            // because its init clears the framebuffer. Serial output is unaffected.
+            wm::render_desktop(&mut fb, 0);
+            println!("desktop: master-stack layout rendered (3 windows).");
         }
         None => println!("warning: no usable Limine framebuffer; continuing on serial only"),
     }
@@ -40,27 +44,6 @@ extern "C" fn _start() -> ! {
     println!("Halting. Nothing more to do yet.");
 
     halt_loop()
-}
-
-/// Draws the Lumen OS / Xunix banner in the Cherry Dark theme.
-fn draw_banner() {
-    let (width, height, cols, rows) = console::info().unwrap_or((0, 0, 0, 0));
-
-    console::bar(
-        "  LUMEN OS  //  XUNIX v0.1.0-alpha",
-        console::THEME_ACCENT_FG,
-        console::THEME_ACCENT,
-    );
-    println!();
-    println!("  Lumen OS / Xunix v0.1.0");
-    println!("  A bare-metal x86_64 kernel written in Rust (no_std).");
-    println!();
-    println!("  display    {}x{} px, {} x {} text cells", width, height, cols, rows);
-    println!("  boot       Limine protocol, higher-half kernel");
-    println!("  console    8x8 bitmap font, scaled 2x");
-    println!("  serial     COM1 115200 8N1 (mirrored)");
-    println!();
-    println!("  Status: framebuffer console online.");
 }
 
 fn halt_loop() -> ! {
