@@ -1,51 +1,64 @@
-//! Desktop window manager for the Limine GOP framebuffer.
+//! Desktop window manager for the Limine GOP framebuffer, styled after the macOS desktop
+//! with the Cherry Dark palette (#800020 accent, #12060A background, #F2E6E9 text).
 //!
-//! Layout: a desktop icon column on the left, a bottom taskbar (Start button, one tab per
-//! open app, and a tray with battery, memory, and RTC clock), and a work area holding app
-//! windows. Windows have styled titlebars with minimize and close buttons and a soft drop
-//! shadow. Windows are either master-stack tiled or freely floating and draggable.
-//! Colors follow the Cherry Dark theme; the Start button uses #800020.
+//! Layout: a top menu bar (LUMEN name and menus on the left, date, clock, memory, and battery
+//! status on the right), desktop widgets on the right side (clock and date, system info with
+//! kernel version and uptime), a centered floating dock at the bottom with Terminal, Files,
+//! Settings, and Info, and app windows in the area between them. Windows have traffic-light
+//! controls and are either master-stack tiled or freely floating and draggable.
 //!
-//! Pointer handling (`Desktop::pointer_down`, `pointer_move`, `pointer_up`) is implemented
-//! but no pointer driver is wired yet, so the keyboard terminal remains the only input.
+//! Pointer handling (`pointer_down`, `pointer_move`, `pointer_up`) is fed by the PS/2 mouse
+//! driver in mouse.rs. The framebuffer has no alpha blending, so translucent panels are
+//! drawn as solid dark surfaces.
 #![allow(dead_code)]
 
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::font::{self, GLYPH_H, GLYPH_W};
 use crate::framebuffer::Framebuffer;
 
-pub const TASKBAR_H: usize = 30;
+pub const MENU_BAR_H: usize = 24;
 pub const BORDER: usize = 1;
-pub const TITLE_H: usize = 22;
-const BTN: usize = 14;
+pub const TITLE_H: usize = 24;
+const DOCK_H: usize = 56;
+const DOCK_MARGIN: usize = 10;
+const DOCK_RESERVE: usize = DOCK_H + 2 * DOCK_MARGIN;
+const DOCK_PAD: usize = 12;
+const DOCK_SLOT: usize = 64;
+const DOCK_ICON: usize = 44;
+const LIGHT: usize = 12;
+const LIGHT_GAP: usize = 6;
 const PAD_X: usize = 8;
 const LINE_GAP: usize = 4;
 const GAP: usize = 6;
-const SHADOW_OFF: usize = 3;
-const ICON_COL_W: usize = 96;
-const ICON_SIZE: usize = 48;
-const ICON_X: usize = 24;
-const ICON_Y0: usize = 16;
-const ICON_STEP: usize = 76;
-const START_W: usize = 84;
-const TAB_W: usize = 128;
-const MENU_W: usize = 180;
-const MENU_ITEM_H: usize = 24;
-const MENU_ITEMS: usize = 5;
+const SHADOW_OFF: usize = 4;
+const WIDGET_W: usize = 208;
+const WIDGET_MARGIN: usize = 16;
+const WIDGET_COL: usize = WIDGET_W + 2 * WIDGET_MARGIN;
+const CLOCK_H: usize = 104;
+const INFO_H: usize = 124;
+const WIDGET_GAP: usize = 12;
+const TIME_SCALE: usize = 4;
+const MENU_LOGO_W: usize = 112;
+const MENU_PAD: usize = 10;
+const MENU_ITEMS: usize = 3;
+const MENU_LABELS: [&str; MENU_ITEMS] = ["File", "View", "Terminal"];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 pub const CHERRY: u32 = 0x0080_0020;
 const CHERRY_HOT: u32 = 0x00A0_2840;
 pub const DESKTOP_BG: u32 = 0x0012_060A;
-pub const TASKBAR_BG: u32 = 0x0010_0508;
-const TAB_BG: u32 = 0x0026_0C16;
-const TAB_ACTIVE: u32 = 0x0060_1830;
-const TRAY_BG: u32 = 0x0018_0A10;
-const MENU_BG: u32 = 0x0018_0A12;
-const ICON_BG: u32 = 0x002A_0E18;
-const BAR_FG: u32 = 0x00FF_FFFF;
+const MENUBAR_BG: u32 = 0x000B_0406;
+const DOCK_BG: u32 = 0x0018_0A10;
+const DOCK_BORDER: u32 = 0x0040_1A28;
+const WIDGET_BG: u32 = 0x0018_0A12;
+const WIDGET_BORDER: u32 = 0x0036_1A22;
+const ICON_BG: u32 = 0x0026_0E18;
 pub const TEXT_FG: u32 = 0x00F2_E6E9;
 pub const TEXT_DIM: u32 = 0x00A8_8C94;
 pub const WHITE: u32 = 0x00FF_FFFF;
@@ -54,8 +67,12 @@ const BORDER_FOCUS: u32 = 0x00B0_2A4A;
 const TITLE_IDLE: u32 = 0x0024_0E16;
 pub const CONTENT_BG: u32 = 0x000E_0508;
 const SHADOW: u32 = 0x0004_0102;
-const BTN_BG: u32 = 0x0033_1A24;
-const BTN_CLOSE: u32 = 0x00A8_1E3C;
+const LIGHT_CLOSE: u32 = 0x00FF_5F57;
+const LIGHT_MIN: u32 = 0x00FE_BC2E;
+const LIGHT_ZOOM: u32 = 0x0028_C840;
+const LIGHT_DIM: u32 = 0x0054_3A40;
+
+static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Axis-aligned rectangle in framebuffer pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,22 +95,37 @@ fn contains(r: Rect, x: usize, y: usize) -> bool {
     x >= r.x && y >= r.y && x - r.x < r.width && y - r.y < r.height
 }
 
+/// Traffic-light button i (0 close, 1 minimize, 2 zoom) inside a window's titlebar.
+fn light(r: Rect, i: usize) -> Rect {
+    Rect::new(
+        r.x + BORDER + PAD_X + i * (LIGHT + LIGHT_GAP),
+        r.y + BORDER + (TITLE_H - LIGHT) / 2,
+        LIGHT,
+        LIGHT,
+    )
+}
+
 fn close_button(r: Rect) -> Rect {
-    let inner_right = (r.x + r.width).saturating_sub(BORDER);
-    let x = inner_right.saturating_sub(BTN + 4);
-    Rect::new(x, r.y + BORDER + (TITLE_H - BTN) / 2, BTN, BTN)
+    light(r, 0)
 }
 
 fn min_button(r: Rect) -> Rect {
-    let c = close_button(r);
-    Rect::new(c.x.saturating_sub(BTN + 4), c.y, BTN, BTN)
+    light(r, 1)
+}
+
+fn zoom_button(r: Rect) -> Rect {
+    light(r, 2)
+}
+
+fn title_x(r: Rect) -> usize {
+    zoom_button(r).x + LIGHT + 12
 }
 
 fn titlebar(r: Rect) -> Rect {
     Rect::new(r.x + BORDER, r.y + BORDER, r.width.saturating_sub(2 * BORDER), TITLE_H)
 }
 
-/// A window: a titled, bordered frame with shadow, titlebar buttons, and text lines.
+/// A window: a titled, bordered frame with shadow, traffic-light controls, and text lines.
 pub struct Window<'a> {
     pub title: &'a str,
     pub rect: Rect,
@@ -102,7 +134,7 @@ pub struct Window<'a> {
 }
 
 impl Window<'_> {
-    /// Draws the shadow, border, styled titlebar, buttons, and content.
+    /// Draws the shadow, border, titlebar with controls, and content.
     /// Windows too small to hold a titlebar are skipped.
     pub fn draw(&self, fb: &mut Framebuffer) {
         let r = self.rect;
@@ -122,12 +154,19 @@ impl Window<'_> {
         let (title_bg, title_fg) = if self.focused { (CHERRY, WHITE) } else { (TITLE_IDLE, TEXT_DIM) };
         fb.fill_rect(inner.x, inner.y, inner.width, TITLE_H, title_bg);
 
-        let close = close_button(r);
-        let min = min_button(r);
-        let title_max = min.x.saturating_sub(inner.x + PAD_X + 4);
-        draw_text(fb, inner.x + PAD_X, inner.y + (TITLE_H - GLYPH_H) / 2, title_max, self.title, title_fg);
-        draw_button(fb, min, "-", BTN_BG, TEXT_FG);
-        draw_button(fb, close, "x", BTN_CLOSE, WHITE);
+        let lights = [
+            (close_button(r), LIGHT_CLOSE),
+            (min_button(r), LIGHT_MIN),
+            (zoom_button(r), LIGHT_ZOOM),
+        ];
+        for (btn, color) in lights.iter() {
+            let c = if self.focused { *color } else { LIGHT_DIM };
+            fill_circle(fb, *btn, c);
+        }
+
+        let tx = title_x(r);
+        let title_max = (inner.x + inner.width).saturating_sub(tx + PAD_X);
+        draw_text(fb, tx, inner.y + (TITLE_H - GLYPH_H) / 2, title_max, self.title, title_fg);
 
         let content_y = inner.y + TITLE_H;
         let content_h = inner.height - TITLE_H;
@@ -142,11 +181,20 @@ impl Window<'_> {
     }
 }
 
-fn draw_button(fb: &mut Framebuffer, r: Rect, label: &str, bg: u32, fg: u32) {
-    fb.fill_rect(r.x, r.y, r.width, r.height, bg);
-    let x = r.x + r.width.saturating_sub(GLYPH_W) / 2;
-    let y = r.y + r.height.saturating_sub(GLYPH_H) / 2;
-    draw_text(fb, x, y, r.width, label, fg);
+/// Fills a circle inscribed in rectangle `r`.
+fn fill_circle(fb: &mut Framebuffer, r: Rect, color: u32) {
+    let rad = (r.width / 2) as i32;
+    let cx = (r.x + r.width / 2) as i32;
+    let cy = (r.y + r.height / 2) as i32;
+    for py in r.y..r.y + r.height {
+        for px in r.x..r.x + r.width {
+            let dx = px as i32 - cx;
+            let dy = py as i32 - cy;
+            if dx * dx + dy * dy <= rad * rad {
+                fb.put_pixel(px, py, color);
+            }
+        }
+    }
 }
 
 /// Draws 8x8 text at 1x scale, clipped to `max_w` pixels. Only foreground pixels are written.
@@ -165,6 +213,22 @@ fn draw_text(fb: &mut Framebuffer, x: usize, y: usize, max_w: usize, text: &str,
             }
         }
         cx += GLYPH_W;
+    }
+}
+
+/// Draws text scaled by an integer factor (each glyph pixel becomes a scale x scale block).
+fn draw_text_scaled(fb: &mut Framebuffer, x: usize, y: usize, scale: usize, text: &str, fg: u32) {
+    let mut cx = x;
+    for &byte in text.as_bytes() {
+        let glyph = font::glyph(byte);
+        for (gy, &bits) in glyph.iter().enumerate() {
+            for gx in 0..GLYPH_W {
+                if (bits >> gx) & 1 == 1 {
+                    fb.fill_rect(cx + gx * scale, y + gy * scale, scale, scale, fg);
+                }
+            }
+        }
+        cx += GLYPH_W * scale;
     }
 }
 
@@ -240,26 +304,75 @@ fn cmos_read(reg: u8) -> u8 {
     value
 }
 
-/// Reads the RTC clock as (hours, minutes, seconds). Handles BCD and 12-hour modes.
-fn rtc_time() -> (u8, u8, u8) {
+#[derive(Clone, Copy)]
+struct DateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+}
+
+/// Reads the CMOS real-time clock. Handles BCD and 12-hour modes.
+fn rtc_datetime() -> DateTime {
     while cmos_read(0x0A) & 0x80 != 0 {}
-    let b = cmos_read(0x0B);
-    let bin = b & 0x04 != 0;
-    let twelve = b & 0x02 == 0;
-    let conv = |v: u8| if bin { v } else { (v >> 4) * 10 + (v & 0x0F) };
-    let s = conv(cmos_read(0x00));
-    let m = conv(cmos_read(0x02));
-    let hr = cmos_read(0x04);
-    let pm = hr & 0x80 != 0;
-    let mut h = conv(hr & 0x7F);
+    let status = cmos_read(0x0B);
+    let binary = status & 0x04 != 0;
+    let twelve = status & 0x02 == 0;
+    let conv = |v: u8| -> i64 {
+        if binary {
+            v as i64
+        } else {
+            ((v >> 4) * 10 + (v & 0x0F)) as i64
+        }
+    };
+    let sec = conv(cmos_read(0x00));
+    let min = conv(cmos_read(0x02));
+    let hour_raw = cmos_read(0x04);
+    let pm = hour_raw & 0x80 != 0;
+    let mut hour = conv(hour_raw & 0x7F);
     if twelve {
-        if pm && h < 12 {
-            h += 12;
-        } else if !pm && h == 12 {
-            h = 0;
+        if pm && hour < 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
         }
     }
-    (h, m, s)
+    let day = conv(cmos_read(0x07));
+    let month = conv(cmos_read(0x08));
+    let year = conv(cmos_read(0x09));
+    DateTime { year: 2000 + year, month, day, hour, min, sec }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn epoch_secs(dt: DateTime) -> i64 {
+    days_from_civil(dt.year, dt.month, dt.day) * 86400 + dt.hour * 3600 + dt.min * 60 + dt.sec
+}
+
+fn weekday(dt: DateTime) -> &'static str {
+    let days = days_from_civil(dt.year, dt.month, dt.day);
+    WEEKDAYS[(days + 4).rem_euclid(7) as usize]
+}
+
+fn month_index(dt: DateTime) -> usize {
+    (dt.month - 1).clamp(0, 11) as usize
+}
+
+/// Seconds since the desktop was created.
+fn uptime_secs() -> u64 {
+    let now = epoch_secs(rtc_datetime());
+    (now - BOOT_EPOCH.load(Ordering::Relaxed) as i64).max(0) as u64
 }
 
 /// Applications that can own a window. Window slot i is APPS[i]; slot 0 is the terminal,
@@ -303,8 +416,6 @@ impl App {
     }
 }
 
-const MENU_LABELS: [&str; MENU_ITEMS] = ["Terminal", "Files", "Settings", "System Info", "Tiling / Floating"];
-
 // Terminal window rectangle, published by `Desktop::render` for `terminal_rect`.
 static TERM_RECT: [AtomicUsize; 4] = [
     AtomicUsize::new(0),
@@ -320,18 +431,22 @@ struct WinState {
     float: Rect,
 }
 
-/// Full desktop state: window open/minimize/focus, layout mode, start menu, and drag.
+/// Full desktop state: window open/minimize/focus, layout mode, and drag.
 pub struct Desktop {
     wins: [WinState; 4],
     focus: usize,
     floating: bool,
-    menu_open: bool,
     drag: Option<(usize, usize, usize)>,
 }
 
-/// Work area: everything right of the icon column and above the taskbar.
+/// Work area: the region between the menu bar and the dock, left of the widget column.
 fn work_area(w: usize, h: usize) -> Rect {
-    Rect::new(ICON_COL_W, 0, w.saturating_sub(ICON_COL_W), h.saturating_sub(TASKBAR_H))
+    Rect::new(
+        0,
+        MENU_BAR_H,
+        w.saturating_sub(WIDGET_COL),
+        h.saturating_sub(MENU_BAR_H + DOCK_RESERVE),
+    )
 }
 
 /// Default floating rectangle for window slot i, cascaded so windows do not stack exactly.
@@ -344,35 +459,39 @@ fn cascade(area: Rect, i: usize) -> Rect {
     )
 }
 
-fn start_rect(h: usize) -> Rect {
-    Rect::new(0, h.saturating_sub(TASKBAR_H), START_W, TASKBAR_H)
+fn menu_item_rect(k: usize) -> Rect {
+    let mut x = MENU_LOGO_W;
+    for label in MENU_LABELS.iter().take(k) {
+        x += label.len() * GLYPH_W + 2 * PAD_X;
+    }
+    let width = MENU_LABELS[k].len() * GLYPH_W + 2 * PAD_X;
+    Rect::new(x, 0, width, MENU_BAR_H)
 }
 
-fn tab_rect(h: usize, i: usize) -> Rect {
+fn dock_rect(w: usize, h: usize) -> Rect {
+    let width = APPS.len() * DOCK_SLOT + 2 * DOCK_PAD;
     Rect::new(
-        START_W + 6 + i * (TAB_W + 4),
-        h.saturating_sub(TASKBAR_H) + 4,
-        TAB_W,
-        TASKBAR_H - 8,
+        w.saturating_sub(width) / 2,
+        h.saturating_sub(DOCK_H + DOCK_MARGIN),
+        width,
+        DOCK_H,
     )
 }
 
-fn menu_rect(h: usize) -> Rect {
-    let height = MENU_ITEMS * MENU_ITEM_H + 8;
-    Rect::new(0, h.saturating_sub(TASKBAR_H + height), MENU_W, height)
+fn dock_slot(w: usize, h: usize, i: usize) -> Rect {
+    let d = dock_rect(w, h);
+    Rect::new(d.x + DOCK_PAD + i * DOCK_SLOT, d.y, DOCK_SLOT, d.height)
 }
 
-fn menu_item_rect(h: usize, k: usize) -> Rect {
-    let m = menu_rect(h);
-    Rect::new(m.x + 4, m.y + 4 + k * MENU_ITEM_H, m.width - 8, MENU_ITEM_H)
-}
-
-fn icon_rect(i: usize) -> Rect {
-    Rect::new(ICON_X, ICON_Y0 + i * ICON_STEP, ICON_SIZE, ICON_SIZE)
+fn panel(fb: &mut Framebuffer, r: Rect) {
+    fb.fill_rect(r.x, r.y, r.width, r.height, WIDGET_BORDER);
+    fb.fill_rect(r.x + 1, r.y + 1, r.width - 2, r.height - 2, WIDGET_BG);
+    fb.fill_rect(r.x + 1, r.y + 1, r.width - 2, 2, CHERRY);
 }
 
 impl Desktop {
     pub fn new(w: usize, h: usize) -> Self {
+        BOOT_EPOCH.store(epoch_secs(rtc_datetime()).max(0) as u64, Ordering::Relaxed);
         let area = work_area(w, h);
         let mut wins = [WinState { open: false, minimized: false, float: Rect::ZERO }; 4];
         for i in 0..4 {
@@ -380,7 +499,7 @@ impl Desktop {
         }
         wins[0].open = true;
         wins[3].open = true;
-        Desktop { wins, focus: 0, floating: false, menu_open: false, drag: None }
+        Desktop { wins, focus: 0, floating: false, drag: None }
     }
 
     fn visible(&self, i: usize) -> bool {
@@ -455,12 +574,12 @@ impl Desktop {
         self.drag = None;
     }
 
-    /// Renders the whole desktop: background, icons, windows, taskbar, and start menu.
+    /// Renders the whole desktop: background, widgets, windows, dock, and menu bar.
     /// Publishes the terminal window rectangle so `terminal_rect` stays in sync.
     pub fn render(&self, fb: &mut Framebuffer) {
         let (w, h) = (fb.width(), fb.height());
         fb.clear(DESKTOP_BG);
-        self.draw_icons(fb);
+        self.draw_widgets(fb, w, h);
 
         let rects = self.layout(w, h);
         let t = rects[0].unwrap_or(Rect::ZERO);
@@ -473,9 +592,9 @@ impl Desktop {
         let _ = write!(res, "resolution  {}x{} px", w, h);
         let mut lay = LineBuf::new();
         let _ = write!(lay, "layout      {}", if self.floating { "floating" } else { "master-stack" });
-        let (hh, mm, ss) = rtc_time();
+        let dt = rtc_datetime();
         let mut clk = LineBuf::new();
-        let _ = write!(clk, "rtc         {:02}:{:02}:{:02}", hh, mm, ss);
+        let _ = write!(clk, "rtc         {:02}:{:02}:{:02}", dt.hour, dt.min, dt.sec);
 
         let no_lines: [&str; 0] = [];
         let files_lines = [
@@ -490,8 +609,8 @@ impl Desktop {
             "Theme         Cherry Dark",
             "Accent        #800020",
             lay.as_str(),
-            "Taskbar       bottom, 30 px",
-            "Icons         4 shortcuts",
+            "Menu bar      top, 24 px",
+            "Dock          4 apps, centered",
         ];
         let info_lines = [
             "LUMEN OS",
@@ -532,125 +651,159 @@ impl Desktop {
             }
         }
 
-        self.draw_taskbar(fb);
-        if self.menu_open {
-            self.draw_menu(fb);
+        self.draw_dock(fb, w, h);
+        self.draw_menubar(fb, w, h);
+    }
+
+    /// Right-side widget column: clock and date, then system info with uptime.
+    fn draw_widgets(&self, fb: &mut Framebuffer, w: usize, h: usize) {
+        let _ = h;
+        let dt = rtc_datetime();
+        let x = w.saturating_sub(WIDGET_W + WIDGET_MARGIN);
+        let y = MENU_BAR_H + WIDGET_MARGIN;
+
+        let clock = Rect::new(x, y, WIDGET_W, CLOCK_H);
+        panel(fb, clock);
+        let mut hm = LineBuf::new();
+        let _ = write!(hm, "{:02}:{:02}", dt.hour, dt.min);
+        let tw = hm.as_str().len() * GLYPH_W * TIME_SCALE;
+        draw_text_scaled(
+            fb,
+            x + WIDGET_W.saturating_sub(tw) / 2,
+            y + 18,
+            TIME_SCALE,
+            hm.as_str(),
+            TEXT_FG,
+        );
+        let mut day = LineBuf::new();
+        let _ = write!(
+            day,
+            "{}, {} {}, {:04}",
+            weekday(dt),
+            MONTHS[month_index(dt)],
+            dt.day,
+            dt.year
+        );
+        let dw = day.as_str().len() * GLYPH_W;
+        draw_text(
+            fb,
+            x + WIDGET_W.saturating_sub(dw) / 2,
+            y + CLOCK_H - 26,
+            WIDGET_W,
+            day.as_str(),
+            TEXT_DIM,
+        );
+
+        let info_y = y + CLOCK_H + WIDGET_GAP;
+        panel(fb, Rect::new(x, info_y, WIDGET_W, INFO_H));
+        let s = uptime_secs();
+        let mut up = LineBuf::new();
+        let _ = write!(
+            up,
+            "uptime  {}d {:02}:{:02}:{:02}",
+            s / 86400,
+            (s % 86400) / 3600,
+            (s % 3600) / 60,
+            s % 60
+        );
+        let mut disp = LineBuf::new();
+        let _ = write!(disp, "display {}x{}", w, h);
+        let rows: [&str; 6] = [
+            "SYSTEM",
+            "kernel  0.1.0-alpha",
+            up.as_str(),
+            disp.as_str(),
+            "memory  N/A",
+            "battery N/A",
+        ];
+        for (i, row) in rows.iter().enumerate() {
+            let color = if i == 0 { TEXT_DIM } else { TEXT_FG };
+            draw_text(
+                fb,
+                x + PAD_X + 4,
+                info_y + PAD_X + i * (GLYPH_H + LINE_GAP) + 4,
+                WIDGET_W.saturating_sub(2 * PAD_X),
+                row,
+                color,
+            );
         }
     }
 
-    fn draw_icons(&self, fb: &mut Framebuffer) {
-        for (i, app) in APPS.iter().enumerate() {
-            let r = icon_rect(i);
-            fb.fill_rect(r.x, r.y, r.width, r.height, ICON_BG);
-            fb.fill_rect(r.x, r.y, r.width, 2, CHERRY);
-            let g = app.glyph();
-            let gx = r.x + r.width.saturating_sub(g.len() * GLYPH_W) / 2;
-            let gy = r.y + (r.height - GLYPH_H) / 2;
-            draw_text(fb, gx, gy, r.width, g, WHITE);
-            let label = app.label();
-            let lx = (ICON_COL_W.saturating_sub(label.len() * GLYPH_W)) / 2;
-            draw_text(fb, lx, r.y + ICON_SIZE + 4, ICON_COL_W, label, TEXT_FG);
-        }
-    }
+    /// Top menu bar: LUMEN name and menus on the left, status on the right.
+    fn draw_menubar(&self, fb: &mut Framebuffer, w: usize, h: usize) {
+        let _ = h;
+        fb.fill_rect(0, 0, w, MENU_BAR_H, MENUBAR_BG);
+        fb.fill_rect(0, MENU_BAR_H - 1, w, 1, BORDER_IDLE);
 
-    fn draw_taskbar(&self, fb: &mut Framebuffer) {
-        let (w, h) = (fb.width(), fb.height());
-        let y0 = h.saturating_sub(TASKBAR_H);
-        fb.fill_rect(0, y0, w, TASKBAR_H, TASKBAR_BG);
-        fb.fill_rect(0, y0, w, 1, CHERRY);
+        fb.fill_rect(MENU_PAD, (MENU_BAR_H - 10) / 2, 10, 10, CHERRY);
+        draw_text(fb, MENU_PAD + 16, (MENU_BAR_H - GLYPH_H) / 2, MENU_LOGO_W, "LUMEN", WHITE);
 
-        let s = start_rect(h);
-        let start_bg = if self.menu_open { CHERRY_HOT } else { CHERRY };
-        fb.fill_rect(s.x, s.y + 1, s.width, s.height - 1, start_bg);
-        draw_text(fb, s.x + PAD_X, y0 + (TASKBAR_H - GLYPH_H) / 2, s.width - PAD_X, "XUNIX", BAR_FG);
-
-        for i in 0..4 {
-            if !self.wins[i].open {
-                continue;
-            }
-            let t = tab_rect(h, i);
-            let minimized = self.wins[i].minimized;
-            let active = i == self.focus && !minimized;
-            let bg = if active { TAB_ACTIVE } else { TAB_BG };
-            fb.fill_rect(t.x, t.y, t.width, t.height, bg);
-            if active {
-                fb.fill_rect(t.x, t.y + t.height - 2, t.width, 2, CHERRY_HOT);
-            }
-            let fg = if minimized { TEXT_DIM } else { WHITE };
-            draw_text(fb, t.x + PAD_X, t.y + (t.height - GLYPH_H) / 2, t.width - 2 * PAD_X, APPS[i].title(), fg);
-        }
-
-        let (hh, mm, ss) = rtc_time();
-        let mut tray = LineBuf::new();
-        let _ = write!(tray, "BAT N/A  MEM N/A  {:02}:{:02}:{:02}", hh, mm, ss);
-        let text = tray.as_str();
-        let tw = text.len() * GLYPH_W + 2 * PAD_X;
-        let tx = w.saturating_sub(tw);
-        fb.fill_rect(tx, y0 + 1, w - tx, TASKBAR_H - 1, TRAY_BG);
-        draw_text(fb, tx + PAD_X, y0 + (TASKBAR_H - GLYPH_H) / 2, w - tx, text, TEXT_FG);
-    }
-
-    fn draw_menu(&self, fb: &mut Framebuffer) {
-        let (w, h) = (fb.width(), fb.height());
-        let _ = w;
-        let m = menu_rect(h);
-        fb.fill_rect(m.x, m.y, m.width, m.height, CHERRY);
-        fb.fill_rect(m.x + 1, m.y + 1, m.width - 2, m.height - 2, MENU_BG);
         for (k, label) in MENU_LABELS.iter().enumerate() {
-            let r = menu_item_rect(h, k);
-            draw_text(fb, r.x + PAD_X, r.y + (r.height - GLYPH_H) / 2, r.width - 2 * PAD_X, label, TEXT_FG);
+            let r = menu_item_rect(k);
+            draw_text(fb, r.x + PAD_X, (MENU_BAR_H - GLYPH_H) / 2, r.width - 2 * PAD_X, label, TEXT_FG);
         }
+
+        let dt = rtc_datetime();
+        let mut st = LineBuf::new();
+        let _ = write!(
+            st,
+            "MEM N/A   BAT N/A   {} {} {}  {:02}:{:02}:{:02}",
+            weekday(dt),
+            MONTHS[month_index(dt)],
+            dt.day,
+            dt.hour,
+            dt.min,
+            dt.sec
+        );
+        let tw = st.as_str().len() * GLYPH_W;
+        let sx = w.saturating_sub(tw + MENU_PAD);
+        draw_text(fb, sx, (MENU_BAR_H - GLYPH_H) / 2, w - sx, st.as_str(), TEXT_FG);
     }
 
-    fn activate_menu(&mut self, k: usize) {
-        if k < 4 {
-            self.open_app(k);
-        } else {
-            self.toggle_floating();
+    /// Centered floating dock with rounded-style border and one icon per app.
+    fn draw_dock(&self, fb: &mut Framebuffer, w: usize, h: usize) {
+        let d = dock_rect(w, h);
+        fb.fill_rect(d.x, d.y, d.width, d.height, DOCK_BORDER);
+        fb.fill_rect(d.x + 1, d.y + 1, d.width - 2, d.height - 2, DOCK_BG);
+        for (i, app) in APPS.iter().enumerate() {
+            let s = dock_slot(w, h, i);
+            let icon = Rect::new(
+                s.x + (DOCK_SLOT - DOCK_ICON) / 2,
+                d.y + 4,
+                DOCK_ICON,
+                DOCK_ICON,
+            );
+            fb.fill_rect(icon.x, icon.y, icon.width, icon.height, ICON_BG);
+            fb.fill_rect(icon.x, icon.y, icon.width, 2, CHERRY);
+            let g = app.glyph();
+            let gx = icon.x + icon.width.saturating_sub(g.len() * GLYPH_W) / 2;
+            let gy = icon.y + icon.height.saturating_sub(GLYPH_H) / 2;
+            draw_text(fb, gx, gy, icon.width, g, WHITE);
+            if self.wins[i].open {
+                fb.fill_rect(s.x + (DOCK_SLOT - 4) / 2, d.y + DOCK_H - 8, 4, 4, TEXT_FG);
+            }
         }
     }
 
     /// Handles a pointer press at (x, y) on a w x h framebuffer.
     pub fn pointer_down(&mut self, w: usize, h: usize, x: usize, y: usize) {
-        if y >= h.saturating_sub(TASKBAR_H) {
-            self.menu_open = false;
-            if contains(start_rect(h), x, y) {
-                self.menu_open = !self.menu_open;
-                return;
-            }
-            for i in 0..4 {
-                if self.wins[i].open && contains(tab_rect(h, i), x, y) {
-                    if self.focus == i && !self.wins[i].minimized {
-                        self.minimize_app(i);
-                    } else {
-                        self.wins[i].minimized = false;
-                        self.focus = i;
-                    }
+        if y < MENU_BAR_H {
+            for k in 0..MENU_ITEMS {
+                if contains(menu_item_rect(k), x, y) {
+                    self.menu_action(k);
                     return;
                 }
             }
             return;
         }
 
-        if self.menu_open {
-            self.menu_open = false;
-            let m = menu_rect(h);
-            if contains(m, x, y) {
-                for k in 0..MENU_ITEMS {
-                    if contains(menu_item_rect(h, k), x, y) {
-                        self.activate_menu(k);
+        if y >= h.saturating_sub(DOCK_RESERVE) {
+            if contains(dock_rect(w, h), x, y) {
+                for i in 0..APPS.len() {
+                    if contains(dock_slot(w, h, i), x, y) {
+                        self.open_app(i);
                         return;
                     }
-                }
-                return;
-            }
-        }
-
-        if x < ICON_COL_W {
-            for i in 0..4 {
-                if contains(icon_rect(i), x, y) {
-                    self.open_app(i);
-                    return;
                 }
             }
             return;
@@ -674,11 +827,23 @@ impl Desktop {
                 self.minimize_app(i);
                 return;
             }
+            if contains(zoom_button(r), x, y) {
+                self.toggle_floating();
+                return;
+            }
             self.focus = i;
             if self.floating && contains(titlebar(r), x, y) {
                 self.drag = Some((i, x - r.x, y - r.y));
             }
             return;
+        }
+    }
+
+    fn menu_action(&mut self, k: usize) {
+        match k {
+            0 => self.open_app(1),
+            1 => self.toggle_floating(),
+            _ => self.open_app(0),
         }
     }
 
@@ -694,8 +859,14 @@ impl Desktop {
         }
         let area = work_area(w, h);
         let r = self.wins[i].float;
-        let nx = x.saturating_sub(dx).max(area.x).min((area.x + area.width).saturating_sub(r.width));
-        let ny = y.saturating_sub(dy).max(area.y).min((area.y + area.height).saturating_sub(r.height));
+        let nx = x
+            .saturating_sub(dx)
+            .max(area.x)
+            .min((area.x + area.width).saturating_sub(r.width));
+        let ny = y
+            .saturating_sub(dy)
+            .max(area.y)
+            .min((area.y + area.height).saturating_sub(r.height));
         self.wins[i].float.x = nx;
         self.wins[i].float.y = ny;
     }

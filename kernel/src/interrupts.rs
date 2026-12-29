@@ -1,7 +1,8 @@
 //! Interrupt Descriptor Table and legacy 8259 PIC setup for the x86_64 kernel.
 //!
 //! The PIC is remapped so hardware IRQs 0-15 land on vectors 32-47 instead of colliding
-//! with CPU exceptions 0-31. Only IRQ1 (PS/2 keyboard, vector 33) is unmasked.
+//! with CPU exceptions 0-31. Unmasked lines: IRQ1 (PS/2 keyboard, vector 33) and IRQ2
+//! (the slave cascade) on the master, and IRQ4 of the slave (IRQ12, PS/2 mouse, vector 44).
 //! CPU exceptions halt the machine for now. Unused hardware vectors are acknowledged by
 //! returning immediately.
 
@@ -16,10 +17,12 @@ pub const PIC2_DATA: u16 = 0xA1;
 pub const PIC1_OFFSET: u8 = 0x20;
 pub const PIC2_OFFSET: u8 = 0x28;
 pub const VEC_KEYBOARD: u8 = PIC1_OFFSET + 1;
+/// IRQ12 is slave line 4, so its vector is PIC2_OFFSET + 4 = 0x2C.
+pub const VEC_MOUSE: u8 = PIC2_OFFSET + 4;
 const EOI: u8 = 0x20;
 
-// Interrupt stubs. The keyboard stub saves the caller-saved registers, aligns the stack, and
-// calls the Rust handler. The fault stub halts. The spurious stub returns immediately.
+// Interrupt stubs. Each saves the caller-saved registers, aligns the stack, and calls its
+// Rust handler. The fault stub halts. The spurious stub returns immediately.
 global_asm!(
     ".text",
     ".global xunix_isr_keyboard",
@@ -49,6 +52,33 @@ global_asm!(
     "pop rax",
     "pop rbp",
     "iretq",
+    ".global xunix_isr_mouse",
+    "xunix_isr_mouse:",
+    "push rbp",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "mov rbp, rsp",
+    "and rsp, -16",
+    "call xunix_mouse_irq",
+    "mov rsp, rbp",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "pop rbp",
+    "iretq",
     ".global xunix_isr_spurious",
     "xunix_isr_spurious:",
     "iretq",
@@ -61,6 +91,7 @@ global_asm!(
 
 extern "C" {
     fn xunix_isr_keyboard();
+    fn xunix_isr_mouse();
     fn xunix_isr_spurious();
     fn xunix_isr_fault();
 }
@@ -133,12 +164,22 @@ fn io_wait() {
     unsafe { outb(0x80, 0) };
 }
 
-/// Acknowledges the current hardware interrupt on the master PIC.
+/// Acknowledges the current master-PIC interrupt (IRQ0-7).
 pub fn send_eoi() {
     unsafe { outb(PIC1_CMD, EOI) };
 }
 
-/// Remaps both PICs to vectors 32-47 and masks everything except IRQ1.
+/// Acknowledges a slave-PIC interrupt (IRQ8-15). The slave needs its own EOI, and the
+/// master needs one too because the cascade line (IRQ2) carried it.
+pub fn send_eoi_slave() {
+    unsafe {
+        outb(PIC2_CMD, EOI);
+        outb(PIC1_CMD, EOI);
+    }
+}
+
+/// Remaps both PICs to vectors 32-47 and masks everything except IRQ1, IRQ2 (cascade),
+/// and IRQ12 (slave line 4).
 unsafe fn remap_pic() {
     outb(PIC1_CMD, 0x11);
     io_wait();
@@ -156,9 +197,10 @@ unsafe fn remap_pic() {
     io_wait();
     outb(PIC2_DATA, 0x01);
     io_wait();
-    // Mask all IRQs except IRQ1 (keyboard) on the master. Mask all of the slave.
-    outb(PIC1_DATA, !(1u8 << 1));
-    outb(PIC2_DATA, 0xFF);
+    // Master: unmask IRQ1 (keyboard) and IRQ2 (cascade). Mask the rest.
+    outb(PIC1_DATA, !((1u8 << 1) | (1u8 << 2)));
+    // Slave: unmask IRQ4 (PS/2 mouse, IRQ12). Mask the rest.
+    outb(PIC2_DATA, !(1u8 << 4));
 }
 
 /// Builds the IDT, remaps the PIC, and loads the IDT with `lidt`.
@@ -177,6 +219,7 @@ pub fn init() {
             *entry = IdtEntry::new(xunix_isr_spurious as usize as u64, cs);
         }
         idt[VEC_KEYBOARD as usize] = IdtEntry::new(xunix_isr_keyboard as usize as u64, cs);
+        idt[VEC_MOUSE as usize] = IdtEntry::new(xunix_isr_mouse as usize as u64, cs);
 
         remap_pic();
 

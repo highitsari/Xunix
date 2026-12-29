@@ -1,6 +1,6 @@
 //! XUNIX kernel entry point. Boots via the Limine boot protocol, prints to COM1,
 //! renders the desktop on the Limine GOP framebuffer, then runs an interactive
-//! terminal driven by the PS/2 keyboard (IRQ1).
+//! terminal driven by the PS/2 keyboard (IRQ1) with pointer input from the PS/2 mouse (IRQ12).
 #![no_std]
 #![no_main]
 
@@ -11,6 +11,7 @@ mod font;
 mod framebuffer;
 mod interrupts;
 mod keyboard;
+mod mouse;
 mod terminal;
 mod wm;
 
@@ -43,20 +44,22 @@ extern "C" fn _start() -> ! {
             // because its init clears the framebuffer. Serial output is unaffected.
             // Render the desktop before the terminal: the terminal reads the window rectangle
             // that `Desktop::render` publishes.
-            let desktop = wm::Desktop::new(fb.width(), fb.height());
+            let mut desktop = wm::Desktop::new(fb.width(), fb.height());
             desktop.render(&mut fb);
-            println!("desktop: taskbar, icons and windows rendered.");
+            println!("desktop: menu bar, widgets, dock and windows rendered.");
 
             interrupts::init();
             keyboard::init();
-            println!("interrupts: IDT loaded, PIC remapped (IRQ1 unmasked).");
+            mouse::init(fb.width(), fb.height());
+            println!("interrupts: IDT loaded, PIC remapped (IRQ1, IRQ2, IRQ12 unmasked).");
 
             let mut term = terminal::Terminal::new();
             term.banner();
             term.redraw(&mut fb);
+            mouse::draw_cursor(&mut fb);
             println!("terminal: interactive shell running in the terminal window.");
 
-            event_loop(&mut fb, &mut term)
+            event_loop(&mut fb, &mut term, &mut desktop)
         }
         None => {
             println!("warning: no usable Limine framebuffer; continuing on serial only");
@@ -67,18 +70,48 @@ extern "C" fn _start() -> ! {
     }
 }
 
-/// Enables interrupts and services keystrokes. Sleeps with `hlt` when the queue is empty.
-/// Interrupts are masked while checking the queue, so a key cannot slip in between the
+/// Forwards one pointer event to the desktop.
+fn apply_pointer(desktop: &mut wm::Desktop, w: usize, h: usize, ev: mouse::Event) {
+    match ev.kind {
+        mouse::Kind::Move => desktop.pointer_move(w, h, ev.x, ev.y),
+        mouse::Kind::Down => desktop.pointer_down(w, h, ev.x, ev.y),
+        mouse::Kind::Up => desktop.pointer_up(),
+    }
+}
+
+/// Services keyboard and pointer input. Sleeps with `hlt` when both queues are empty.
+/// Interrupts are masked while checking the queues, so an event cannot slip in between the
 /// check and the halt. `sti` followed by `hlt` is atomic on x86.
-fn event_loop(fb: &mut Framebuffer, term: &mut terminal::Terminal) -> ! {
+fn event_loop(
+    fb: &mut Framebuffer,
+    term: &mut terminal::Terminal,
+    desktop: &mut wm::Desktop,
+) -> ! {
     loop {
         unsafe { asm!("cli", options(nomem, nostack)) };
-        match keyboard::pop() {
-            Some(byte) => {
-                unsafe { asm!("sti", options(nomem, nostack)) };
-                term.handle_byte(fb, byte);
+        let key = keyboard::pop();
+        let first = if key.is_none() { mouse::pop() } else { None };
+        if key.is_none() && first.is_none() {
+            unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+            continue;
+        }
+        unsafe { asm!("sti", options(nomem, nostack)) };
+
+        if let Some(byte) = key {
+            term.handle_byte(fb, byte);
+            mouse::draw_cursor(fb);
+        }
+
+        if let Some(ev) = first {
+            let (w, h) = (fb.width(), fb.height());
+            apply_pointer(desktop, w, h, ev);
+            while let Some(more) = mouse::pop() {
+                apply_pointer(desktop, w, h, more);
             }
-            None => unsafe { asm!("sti", "hlt", options(nomem, nostack)) },
+            // Pointer input can change window geometry or focus, so repaint everything.
+            desktop.render(fb);
+            term.redraw(fb);
+            mouse::draw_cursor(fb);
         }
     }
 }
