@@ -681,8 +681,9 @@ impl Terminal {
 
     fn free(&mut self) {
         self.emit("memory: total unknown (Limine memory map not read by the kernel yet)");
-        self.say(format_args!("terminal scrollback: {} of {} lines used", self.count, HISTORY));
-        self.say(format_args!("command history: {} of {} entries used", self.cmd_count, CMD_HISTORY));
+        let (used, cmds) = (self.count, self.cmd_count);
+        self.say(format_args!("terminal scrollback: {} of {} lines used", used, HISTORY));
+        self.say(format_args!("command history: {} of {} entries used", cmds, CMD_HISTORY));
     }
 
     fn show_history(&mut self) {
