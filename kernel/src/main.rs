@@ -1,5 +1,5 @@
 //! XUNIX kernel entry point. Boots via the Limine boot protocol, prints to COM1,
-//! renders the tiling desktop on the Limine GOP framebuffer, then runs an interactive
+//! renders the desktop on the Limine GOP framebuffer, then runs an interactive
 //! terminal driven by the PS/2 keyboard (IRQ1).
 #![no_std]
 #![no_main]
@@ -39,10 +39,13 @@ extern "C" fn _start() -> ! {
     match framebuffer::init() {
         Some(mut fb) => {
             println!("framebuffer: {}x{} online", fb.width(), fb.height());
-            // The tiling desktop owns the screen. The text console is not started here,
+            // The desktop owns the screen. The text console is not started here,
             // because its init clears the framebuffer. Serial output is unaffected.
-            wm::render_desktop(&mut fb, 0);
-            println!("desktop: master-stack layout rendered (3 windows).");
+            // Render the desktop before the terminal: the terminal reads the window rectangle
+            // that `Desktop::render` publishes.
+            let desktop = wm::Desktop::new(fb.width(), fb.height());
+            desktop.render(&mut fb);
+            println!("desktop: taskbar, icons and windows rendered.");
 
             interrupts::init();
             keyboard::init();
