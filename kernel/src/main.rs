@@ -126,7 +126,7 @@ fn event_loop(
         let (w, h) = (fb.width(), fb.height());
         loop {
             if let Some(byte) = key {
-                term.apply_byte(byte);
+                term.handle_byte(fb, byte);
             }
             if let Some(ev) = ptr_ev {
                 apply_pointer(desktop, w, h, ev);
