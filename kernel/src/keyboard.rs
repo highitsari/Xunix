@@ -3,6 +3,10 @@
 //! printable ASCII, '\n' for Enter, and 0x08 for Backspace. Shift and Caps Lock are tracked.
 //! Extended (0xE0-prefixed) keys such as the arrows are read and ignored.
 //!
+//! Port 0x60 is shared with the PS/2 mouse. Status register bit 5 (0x20) tells which device
+//! produced the byte in the output buffer: 0 means keyboard, 1 means mouse. This handler reads
+//! port 0x60 only when bit 5 is clear, so mouse bytes are left for the IRQ12 handler.
+//!
 //! The queue is single-producer (the IRQ handler) and single-consumer (the main loop), so
 //! it uses atomic indices and needs no lock.
 
@@ -13,6 +17,8 @@ use crate::interrupts;
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
+const ST_OUT_FULL: u8 = 0x01;
+const ST_AUX: u8 = 0x20;
 const QUEUE_LEN: usize = 64;
 
 const KEY_BACKSPACE: u8 = 0x0E;
@@ -31,7 +37,7 @@ static EXTENDED: AtomicBool = AtomicBool::new(false);
 /// Discards any bytes the controller buffered before the handler was installed.
 pub fn init() {
     for _ in 0..16 {
-        if unsafe { interrupts::inb(STATUS_PORT) } & 1 == 0 {
+        if unsafe { interrupts::inb(STATUS_PORT) } & ST_OUT_FULL == 0 {
             break;
         }
         unsafe { interrupts::inb(DATA_PORT) };
@@ -64,9 +70,13 @@ fn push(byte: u8) {
 /// IRQ1 handler, called from the assembly stub in interrupts.rs.
 #[no_mangle]
 extern "C" fn xunix_keyboard_irq() {
-    let scancode = unsafe { interrupts::inb(DATA_PORT) };
     interrupts::send_eoi();
-    handle_scancode(scancode);
+    let status = unsafe { interrupts::inb(STATUS_PORT) };
+    // Bit 5 set means the byte belongs to the mouse. Leave it in the controller; IRQ12 reads it.
+    if status & ST_OUT_FULL != 0 && status & ST_AUX == 0 {
+        let scancode = unsafe { interrupts::inb(DATA_PORT) };
+        handle_scancode(scancode);
+    }
 }
 
 fn handle_scancode(sc: u8) {

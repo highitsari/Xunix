@@ -1,6 +1,7 @@
 //! XUNIX kernel entry point. Boots via the Limine boot protocol, prints to COM1,
 //! renders the desktop on the Limine GOP framebuffer, then runs an interactive
 //! terminal driven by the PS/2 keyboard (IRQ1) with pointer input from the PS/2 mouse (IRQ12).
+//! The PIT (IRQ0) drives the uptime clock.
 #![no_std]
 #![no_main]
 
@@ -40,6 +41,9 @@ extern "C" fn _start() -> ! {
     match framebuffer::init() {
         Some(mut fb) => {
             println!("framebuffer: {}x{} online", fb.width(), fb.height());
+            if fb.is_double_buffered() {
+                println!("framebuffer: double buffering enabled");
+            }
             // The desktop owns the screen. The text console is not started here,
             // because its init clears the framebuffer. Serial output is unaffected.
             // Render the desktop before the terminal: the terminal reads the window rectangle
@@ -51,12 +55,11 @@ extern "C" fn _start() -> ! {
             interrupts::init();
             keyboard::init();
             mouse::init(fb.width(), fb.height());
-            println!("interrupts: IDT loaded, PIC remapped (IRQ1, IRQ2, IRQ12 unmasked).");
+            println!("interrupts: IDT loaded, PIC remapped (IRQ0, IRQ1, IRQ2, IRQ12 unmasked), PIT at ~100 Hz.");
 
             let mut term = terminal::Terminal::new();
             term.banner();
-            term.redraw(&mut fb);
-            mouse::draw_cursor(&mut fb);
+            repaint(&mut fb, &term, &desktop);
             println!("terminal: interactive shell running in the terminal window.");
 
             event_loop(&mut fb, &mut term, &mut desktop)
@@ -79,7 +82,23 @@ fn apply_pointer(desktop: &mut wm::Desktop, w: usize, h: usize, ev: mouse::Event
     }
 }
 
-/// Services keyboard and pointer input. Sleeps with `hlt` when both queues are empty.
+/// Builds the whole frame in the backbuffer in a fixed order: desktop (clears the old cursor
+/// and any terminal pixels), then terminal contents, then the cursor on top. The finished
+/// frame is then presented to the screen in one copy, so the display never shows a
+/// half-drawn frame.
+fn repaint(fb: &mut Framebuffer, term: &terminal::Terminal, desktop: &wm::Desktop) {
+    desktop.render(fb);
+    term.redraw(fb);
+    mouse::draw_cursor(fb);
+    fb.present();
+}
+
+/// Services keyboard and pointer input. Sleeps with `hlt` when both queues are empty; the PIT
+/// wakes it about 100 times a second, and the frame is repainted once per uptime second so
+/// the clock and uptime widgets stay current.
+///
+/// Events are coalesced: every queued key and pointer event is applied first, then the frame
+/// is repainted once. A burst of mouse packets costs one repaint, not one per packet.
 /// Interrupts are masked while checking the queues, so an event cannot slip in between the
 /// check and the halt. `sti` followed by `hlt` is atomic on x86.
 fn event_loop(
@@ -87,32 +106,42 @@ fn event_loop(
     term: &mut terminal::Terminal,
     desktop: &mut wm::Desktop,
 ) -> ! {
+    let mut last_sec = interrupts::uptime_secs();
     loop {
         unsafe { asm!("cli", options(nomem, nostack)) };
-        let key = keyboard::pop();
-        let first = if key.is_none() { mouse::pop() } else { None };
-        if key.is_none() && first.is_none() {
+        let mut key = keyboard::pop();
+        let mut ptr_ev = if key.is_none() { mouse::pop() } else { None };
+        if key.is_none() && ptr_ev.is_none() {
             unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+            let now = interrupts::uptime_secs();
+            if now != last_sec {
+                last_sec = now;
+                repaint(fb, term, desktop);
+            }
             continue;
         }
         unsafe { asm!("sti", options(nomem, nostack)) };
 
-        if let Some(byte) = key {
-            term.handle_byte(fb, byte);
-            mouse::draw_cursor(fb);
+        // Apply everything queued so far, without repainting in between.
+        let (w, h) = (fb.width(), fb.height());
+        loop {
+            if let Some(byte) = key {
+                term.handle_byte(fb, byte);
+            }
+            if let Some(ev) = ptr_ev {
+                apply_pointer(desktop, w, h, ev);
+            }
+            unsafe { asm!("cli", options(nomem, nostack)) };
+            key = keyboard::pop();
+            ptr_ev = mouse::pop();
+            unsafe { asm!("sti", options(nomem, nostack)) };
+            if key.is_none() && ptr_ev.is_none() {
+                break;
+            }
         }
 
-        if let Some(ev) = first {
-            let (w, h) = (fb.width(), fb.height());
-            apply_pointer(desktop, w, h, ev);
-            while let Some(more) = mouse::pop() {
-                apply_pointer(desktop, w, h, more);
-            }
-            // Pointer input can change window geometry or focus, so repaint everything.
-            desktop.render(fb);
-            term.redraw(fb);
-            mouse::draw_cursor(fb);
-        }
+        repaint(fb, term, desktop);
+        last_sec = interrupts::uptime_secs();
     }
 }
 

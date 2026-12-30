@@ -3,8 +3,9 @@
 //! Keystrokes arrive from the keyboard driver as bytes: printable ASCII, '\n' for Enter, and
 //! 0x08 for Backspace. The terminal keeps a ring of output lines and an input line after the
 //! prompt (`xunix> ` for users, `root# ` for root), draws a block cursor, and runs built-in
-//! commands. A small read-only virtual filesystem backs `ls` and `cat`. Uptime and date come
-//! from the CMOS real-time clock.
+//! commands. A small read-only virtual filesystem backs `ls` and `cat`. Uptime comes from the
+//! PIT tick counter in interrupts.rs. Date and time come from the CMOS real-time clock,
+//! shifted to Eastern Standard Time (UTC-5).
 
 use core::arch::asm;
 use core::fmt::{self, Write};
@@ -25,6 +26,8 @@ const PROMPT_ROOT: &str = "root# ";
 const PROMPT_MAX: usize = 7;
 const MAX_INPUT: usize = COLS - PROMPT_MAX - 1;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/// Display offset from UTC for Eastern Standard Time. The RTC is shifted by this many seconds.
+const EST_OFFSET_SECS: i64 = -5 * 3600;
 
 #[derive(Clone, Copy)]
 struct Line {
@@ -193,8 +196,37 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// Inverse of `days_from_civil`: (year, month, day) for a count of days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn epoch_secs(dt: DateTime) -> i64 {
     days_from_civil(dt.year, dt.month, dt.day) * 86400 + dt.hour * 3600 + dt.min * 60 + dt.sec
+}
+
+/// Splits epoch seconds into calendar fields.
+fn from_epoch_secs(secs: i64) -> DateTime {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    DateTime {
+        year,
+        month,
+        day,
+        hour: rem / 3600,
+        min: (rem % 3600) / 60,
+        sec: rem % 60,
+    }
 }
 
 fn cmos(reg: u8) -> u8 {
@@ -217,7 +249,7 @@ fn rtc_snapshot() -> [u8; 7] {
 }
 
 /// Reads the CMOS real-time clock. Retries until two consecutive reads agree, so a read
-/// taken during an update cycle is never used.
+/// taken during an update cycle is never used. The result is shifted to EST (UTC-5).
 fn rtc_now() -> DateTime {
     let snap = loop {
         while cmos(0x0A) & 0x80 != 0 {}
@@ -251,14 +283,15 @@ fn rtc_now() -> DateTime {
     if century == 0 {
         century = 20;
     }
-    DateTime {
+    let raw = DateTime {
         year: century * 100 + conv(snap[5]),
         month: conv(snap[4]),
         day: conv(snap[3]),
         hour,
         min: conv(snap[1]),
         sec: conv(snap[0]),
-    }
+    };
+    from_epoch_secs(epoch_secs(raw) + EST_OFFSET_SECS)
 }
 
 pub struct Terminal {
@@ -272,7 +305,6 @@ pub struct Terminal {
     cmd_count: usize,
     root: bool,
     pending_wipe: bool,
-    boot_epoch: i64,
 }
 
 impl Terminal {
@@ -288,7 +320,6 @@ impl Terminal {
             cmd_count: 0,
             root: false,
             pending_wipe: false,
-            boot_epoch: epoch_secs(rtc_now()),
         }
     }
 
@@ -487,7 +518,7 @@ impl Terminal {
         self.emit("  ls [path]        list a directory");
         self.emit("  uname [-asnrma]  system name and version");
         self.emit("  uptime           time since boot");
-        self.emit("  date             current date and time (RTC)");
+        self.emit("  date             current date and time (EST, from RTC)");
         self.emit("  free             memory and buffer usage");
         self.emit("  history          list recent commands");
         self.emit("  version          kernel version");
@@ -559,9 +590,9 @@ impl Terminal {
         self.emit(t.line.as_str());
     }
 
+    /// Seconds since boot, counted by the PIT timer (IRQ0).
     fn uptime_secs(&self) -> u64 {
-        let now = epoch_secs(rtc_now());
-        (now - self.boot_epoch).max(0) as u64
+        interrupts::uptime_secs()
     }
 
     fn uptime_cmd(&mut self) {
@@ -578,7 +609,7 @@ impl Terminal {
         let days = days_from_civil(dt.year, dt.month, dt.day);
         let wd = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
         self.say(format_args!(
-            "{} {:04}-{:02}-{:02} {:02}:{:02}:{:02} (RTC)",
+            "{} {:04}-{:02}-{:02} {:02}:{:02}:{:02} EST",
             wd, dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec
         ));
     }
