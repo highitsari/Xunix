@@ -5,6 +5,9 @@
 //! bit2 middle, bit3 always set (used for sync), bit4 dx sign, bit5 dy sign, bit6 x overflow,
 //! bit7 y overflow. The IRQ handler decodes packets, clamps the cursor to the screen, and
 //! queues events. The main loop drains the queue and forwards them to `wm::Desktop`.
+//!
+//! Port 0x60 is shared with the keyboard. This handler reads it only when status bit 5 (0x20)
+//! is set, which marks the byte as coming from the auxiliary (mouse) port.
 #![allow(dead_code)]
 
 use core::ptr::{addr_of, addr_of_mut};
@@ -25,6 +28,8 @@ const CMD_WRITE_AUX: u8 = 0xD4;
 const ACK: u8 = 0xFA;
 const MOUSE_DEFAULTS: u8 = 0xF6;
 const MOUSE_ENABLE: u8 = 0xF4;
+const MOUSE_SET_RATE: u8 = 0xF3;
+const MOUSE_RATE_HZ: u8 = 100;
 const POLL_LIMIT: u32 = 100_000;
 const QUEUE_LEN: usize = 64;
 
@@ -153,16 +158,20 @@ pub fn init(width: usize, height: usize) {
     send_cmd(CMD_READ_CFG);
     let mut cfg = read_data().unwrap_or(0);
     // Bit 0 keyboard IRQ, bit 1 aux IRQ (IRQ12), bit 2 system flag, bit 6 translation.
-    // Clear bit 4 so the keyboard clock stays enabled. Bit 5 (aux clock) stays clear.
-    cfg = (cfg | 0x47) & !0x10;
+    // Clear bit 4 so the keyboard clock stays enabled. Clear bit 5 so the aux clock is enabled.
+    cfg = (cfg | 0x47) & !0x30;
     send_cmd(CMD_WRITE_CFG);
     send_data(cfg);
 
-    let ok = send_mouse(MOUSE_DEFAULTS) && send_mouse(MOUSE_ENABLE);
+    // Reset the device to defaults, set a 100 Hz report rate (touchpads in PS/2 mode accept it),
+    // then start streaming. A failed rate command is not fatal; the device keeps its default.
+    let defaults = send_mouse(MOUSE_DEFAULTS);
+    let _rate = send_mouse(MOUSE_SET_RATE) && send_mouse(MOUSE_RATE_HZ);
+    let enable = send_mouse(MOUSE_ENABLE);
     drain_output();
     LEFT_DOWN.store(false, Ordering::Relaxed);
     PKT_IDX.store(0, Ordering::Relaxed);
-    if ok {
+    if defaults && enable {
         println!("mouse: PS/2 auxiliary device enabled, IRQ12 streaming");
     } else {
         println!("mouse: no ACK from PS/2 device; pointer may not work");
@@ -196,11 +205,16 @@ pub fn position() -> (usize, usize) {
     (CUR_X.load(Ordering::Relaxed), CUR_Y.load(Ordering::Relaxed))
 }
 
+/// True when the output buffer holds a byte from the auxiliary (mouse) port (status bits 0 and 5).
+fn aux_data_ready() -> bool {
+    let status = unsafe { interrupts::inb(STATUS_PORT) };
+    status & ST_OUT_FULL != 0 && status & ST_AUX != 0
+}
+
 /// IRQ12 handler, called from the assembly stub in interrupts.rs.
 #[no_mangle]
 extern "C" fn xunix_mouse_irq() {
-    let status = unsafe { interrupts::inb(STATUS_PORT) };
-    if status & ST_OUT_FULL != 0 && status & ST_AUX != 0 {
+    if aux_data_ready() {
         let byte = unsafe { interrupts::inb(DATA_PORT) };
         handle_byte(byte);
     }
@@ -260,7 +274,8 @@ fn process_packet() {
 }
 
 /// Draws the arrow cursor at the current position. Clipped to the framebuffer.
-/// The main loop redraws the desktop before calling this, which also erases the old cursor.
+/// The main loop repaints the whole screen before calling this, which erases the old cursor
+/// so no trail is left behind.
 pub fn draw_cursor(fb: &mut Framebuffer) {
     let (cx, cy) = position();
     for (row, line) in CURSOR.iter().enumerate() {
