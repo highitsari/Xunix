@@ -6,8 +6,11 @@
 //! bit7 y overflow. The IRQ handler decodes packets, clamps the cursor to the screen, and
 //! queues events. The main loop drains the queue and forwards them to `wm::Desktop`.
 //!
-//! Port 0x60 is shared with the keyboard. This handler reads it only when status bit 5 (0x20)
-//! is set, which marks the byte as coming from the auxiliary (mouse) port.
+//! Port 0x60 is shared with the keyboard. Every read of it is gated on status bit 5 (0x20),
+//! which marks the byte as coming from the auxiliary (mouse) port.
+//!
+//! Fallback: if firmware blocks IRQ12, `poll()` drains aux bytes from port 0x60. It is called
+//! from `pop()`, which the main loop runs with interrupts masked, so it never races the ISR.
 #![allow(dead_code)]
 
 use core::ptr::{addr_of, addr_of_mut};
@@ -26,11 +29,17 @@ const CMD_WRITE_CFG: u8 = 0x60;
 const CMD_ENABLE_AUX: u8 = 0xA8;
 const CMD_WRITE_AUX: u8 = 0xD4;
 const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+const BAT_OK: u8 = 0xAA;
+const MOUSE_RESET: u8 = 0xFF;
 const MOUSE_DEFAULTS: u8 = 0xF6;
 const MOUSE_ENABLE: u8 = 0xF4;
 const MOUSE_SET_RATE: u8 = 0xF3;
 const MOUSE_RATE_HZ: u8 = 100;
+const MOUSE_SET_RES: u8 = 0xE8;
+const MOUSE_RES_8_PER_MM: u8 = 0x03;
 const POLL_LIMIT: u32 = 100_000;
+const SEND_RETRIES: u32 = 3;
 const QUEUE_LEN: usize = 64;
 
 const CURSOR_OUTLINE: u32 = 0x0008_0204;
@@ -70,7 +79,8 @@ pub struct Event {
 
 const EMPTY: Event = Event { kind: Kind::Move, x: 0, y: 0 };
 
-// Single producer (IRQ12 handler) and single consumer (main loop), so atomic indices are enough.
+// Single producer (IRQ12 handler or poll) and single consumer (main loop), so atomic indices
+// are enough. Both producers run with interrupts masked relative to each other.
 static mut QUEUE: [Event; QUEUE_LEN] = [EMPTY; QUEUE_LEN];
 static Q_HEAD: AtomicUsize = AtomicUsize::new(0);
 static Q_TAIL: AtomicUsize = AtomicUsize::new(0);
@@ -93,15 +103,6 @@ fn wait_input_clear() -> bool {
     false
 }
 
-fn wait_output_full() -> bool {
-    for _ in 0..POLL_LIMIT {
-        if unsafe { interrupts::inb(STATUS_PORT) } & ST_OUT_FULL != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn send_cmd(cmd: u8) {
     wait_input_clear();
     unsafe { interrupts::outb(STATUS_PORT, cmd) };
@@ -112,28 +113,22 @@ fn send_data(value: u8) {
     unsafe { interrupts::outb(DATA_PORT, value) };
 }
 
-fn read_data() -> Option<u8> {
-    if wait_output_full() {
-        Some(unsafe { interrupts::inb(DATA_PORT) })
-    } else {
-        None
-    }
-}
-
-/// Sends one byte to the mouse through the controller and waits for its ACK.
-fn send_mouse(value: u8) -> bool {
-    send_cmd(CMD_WRITE_AUX);
-    send_data(value);
-    for _ in 0..4 {
-        match read_data() {
-            Some(ACK) => return true,
-            Some(_) => continue,
-            None => return false,
+/// Reads the next byte that came from the auxiliary port. Keyboard bytes (status bit 5 clear)
+/// are discarded here so they cannot be mistaken for mouse replies.
+fn read_aux() -> Option<u8> {
+    for _ in 0..POLL_LIMIT {
+        let status = unsafe { interrupts::inb(STATUS_PORT) };
+        if status & ST_OUT_FULL != 0 {
+            let byte = unsafe { interrupts::inb(DATA_PORT) };
+            if status & ST_AUX != 0 {
+                return Some(byte);
+            }
         }
     }
-    false
+    None
 }
 
+/// Reads and discards pending controller output (keyboard or aux) before configuration.
 fn drain_output() {
     for _ in 0..16 {
         if unsafe { interrupts::inb(STATUS_PORT) } & ST_OUT_FULL == 0 {
@@ -143,8 +138,40 @@ fn drain_output() {
     }
 }
 
-/// Enables the auxiliary device, turns on IRQ12 in the controller command byte, and starts
-/// data reporting. Call after `interrupts::init` and before `sti`.
+/// Sends one byte to the mouse through the controller (0xD4 prefix) and waits for ACK.
+/// A RESEND (0xFE) reply retries the byte, up to SEND_RETRIES attempts.
+fn send_mouse(value: u8) -> bool {
+    for _ in 0..SEND_RETRIES {
+        send_cmd(CMD_WRITE_AUX);
+        send_data(value);
+        match read_aux() {
+            Some(ACK) => return true,
+            Some(RESEND) => continue,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Full device reset: 0xFF -> ACK, then BAT 0xAA, then device ID 0x00 (standard mouse or
+/// touchpad in PS/2 mode). Reading the BAT and ID bytes keeps them out of the packet stream.
+fn reset_mouse() -> bool {
+    if !send_mouse(MOUSE_RESET) {
+        return false;
+    }
+    if read_aux() != Some(BAT_OK) {
+        return false;
+    }
+    match read_aux() {
+        Some(0x00) => true,
+        // Some devices report a different ID but still stream standard packets; accept them.
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Enables the auxiliary device, turns on IRQ12 in the controller command byte, resets the
+/// pointing device, and starts data reporting. Call after `interrupts::init` and before `sti`.
 pub fn init(width: usize, height: usize) {
     let w = width.max(1);
     let h = height.max(1);
@@ -156,30 +183,46 @@ pub fn init(width: usize, height: usize) {
     drain_output();
     send_cmd(CMD_ENABLE_AUX);
     send_cmd(CMD_READ_CFG);
-    let mut cfg = read_data().unwrap_or(0);
+    let mut cfg = read_aux_or_any();
     // Bit 0 keyboard IRQ, bit 1 aux IRQ (IRQ12), bit 2 system flag, bit 6 translation.
-    // Clear bit 4 so the keyboard clock stays enabled. Clear bit 5 so the aux clock is enabled.
+    // Clear bit 4 (keyboard clock enabled) and bit 5 (aux clock enabled).
     cfg = (cfg | 0x47) & !0x30;
     send_cmd(CMD_WRITE_CFG);
     send_data(cfg);
 
-    // Reset the device to defaults, set a 100 Hz report rate (touchpads in PS/2 mode accept it),
-    // then start streaming. A failed rate command is not fatal; the device keeps its default.
-    let defaults = send_mouse(MOUSE_DEFAULTS);
-    let _rate = send_mouse(MOUSE_SET_RATE) && send_mouse(MOUSE_RATE_HZ);
-    let enable = send_mouse(MOUSE_ENABLE);
+    drain_output();
+    let reset = reset_mouse();
+    // Standard 3-byte packets only. The IntelliMouse sample-rate unlock sequence (200, 100, 80)
+    // is deliberately not sent, since it would switch the device to 4-byte packets.
+    let defaults = reset && send_mouse(MOUSE_DEFAULTS);
+    let _rate = defaults && send_mouse(MOUSE_SET_RATE) && send_mouse(MOUSE_RATE_HZ);
+    let _res = defaults && send_mouse(MOUSE_SET_RES) && send_mouse(MOUSE_RES_8_PER_MM);
+    let enable = defaults && send_mouse(MOUSE_ENABLE);
     drain_output();
     LEFT_DOWN.store(false, Ordering::Relaxed);
     PKT_IDX.store(0, Ordering::Relaxed);
-    if defaults && enable {
-        println!("mouse: PS/2 auxiliary device enabled, IRQ12 streaming");
+    if enable {
+        println!("mouse: PS/2 auxiliary device reset and streaming (3-byte packets)");
     } else {
-        println!("mouse: no ACK from PS/2 device; pointer may not work");
+        println!("mouse: PS/2 init incomplete (reset={}, defaults={}); pointer may not work", reset, defaults);
     }
 }
 
-/// Takes the next pointer event from the queue, if any.
+/// Reads the controller command byte. Returns 0 if no reply arrives.
+fn read_aux_or_any() -> u8 {
+    for _ in 0..POLL_LIMIT {
+        if unsafe { interrupts::inb(STATUS_PORT) } & ST_OUT_FULL != 0 {
+            return unsafe { interrupts::inb(DATA_PORT) };
+        }
+    }
+    0
+}
+
+/// Takes the next pointer event from the queue, if any. Runs the polling fallback first so
+/// that packets arrive even when IRQ12 is not delivered. The caller must hold interrupts
+/// masked, which the main loop does.
 pub fn pop() -> Option<Event> {
+    poll();
     let tail = Q_TAIL.load(Ordering::Relaxed);
     let head = Q_HEAD.load(Ordering::Acquire);
     if tail == head {
@@ -188,6 +231,20 @@ pub fn pop() -> Option<Event> {
     let ev = unsafe { (*addr_of!(QUEUE))[tail % QUEUE_LEN] };
     Q_TAIL.store(tail.wrapping_add(1), Ordering::Release);
     Some(ev)
+}
+
+/// Fallback polling. Drains port 0x60 while the status register reports output-buffer-full
+/// (bit 0) with the byte from the aux port (bit 5). Each read consumes one byte, so this
+/// cannot double-count a packet that the IRQ12 handler would also see; the handler and this
+/// function never run concurrently. Keyboard bytes are left alone.
+pub fn poll() {
+    for _ in 0..64 {
+        if !aux_data_ready() {
+            break;
+        }
+        let byte = unsafe { interrupts::inb(DATA_PORT) };
+        handle_byte(byte);
+    }
 }
 
 fn push(ev: Event) {
