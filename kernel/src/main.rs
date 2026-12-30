@@ -13,6 +13,7 @@ mod framebuffer;
 mod interrupts;
 mod keyboard;
 mod mouse;
+mod pci;
 mod terminal;
 mod wm;
 
@@ -37,6 +38,10 @@ extern "C" fn _start() -> ! {
     if !BASE_REVISION.is_supported() {
         println!("warning: Limine base revision not supported by bootloader");
     }
+
+    // Enumerate PCI devices (NICs, GPUs, storage, etc.) and log them. Config access uses only
+    // port I/O, so this runs before interrupts are set up.
+    pci::init();
 
     match framebuffer::init() {
         Some(mut fb) => {
